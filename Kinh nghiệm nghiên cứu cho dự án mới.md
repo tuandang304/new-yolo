@@ -109,6 +109,9 @@ flowchart LR
      1. Mô hình đã vượt qua vòng sàng lọc trên Kaggle T4 và cần chạy chốt đa seed nhanh; hoặc
      2. Cấu hình bắt buộc vượt quá 15 GB VRAM của T4 (như train baseline DGNet ở độ phân giải $512\text{ px}$ với batch size 16).
    - **Bắt buộc chạy Smoke Test (CPU hoặc 1–2 epoch ngắn)** trước khi gửi job dài lên GPU từ xa để kiểm tra đỉnh VRAM và tốc độ mỗi epoch (tránh tình trạng tràn bộ nhớ ngầm làm thời gian mỗi epoch tăng gấp 10 lần rồi treo).
+   - **Quy trình "L4 để tìm, T4 để chốt" (dự án new-YOLO, 10/2026):** khi cần tìm kiến trúc nhanh, chạy các lượt sàng lọc trên **Colab GPU L4** (ưu tiên tốc độ, nhiều run song song trên nhiều tài khoản Colab); khi đã tìm ra model phù hợp thì mới **chạy lại trên Kaggle T4 miễn phí** cho các lượt chốt/đa seed để tiết kiệm credit. Ghi rõ GPU của từng run, vì so sánh trực tiếp nên cùng loại GPU (hoặc có run neo trên cả hai loại).
+   - **Google Cloud (GCP):** luôn phải dò server/capacity theo zone nên việc lấy VM khá lâu; dùng như nguồn phụ (ví dụ 1 run L4 trong một vòng 5 run) và phải theo dõi VM liên tục để không bị tính tiền khi rảnh.
+   - **Fine-tune từ COCO:** mọi thay đổi làm mất trọng số pretrained ở các tầng nông (SPD, ADown thay conv stride-2) mất 3–3.5 AP sau 30 epoch, nhiều hơn lợi ích độ phân giải mua được; ưu tiên thay đổi bảo toàn trọng số (bỏ head, giảm head, thêm khối khởi tạo 0 ở tầng sâu).
 
 3. **An toàn vận hành máy Local & Chế độ chạy tự động qua đêm (Sleep Mode):**
    - **Không chạy huấn luyện hoặc suy luận nặng trực tiếp trên máy local** (máy local chỉ có $\sim 14\text{ GB RAM}$, rất dễ tràn bộ nhớ gây treo phiên làm việc); máy local chỉ dùng để sửa code, phân tích JSON/CSV nhẹ và điều phối job.
