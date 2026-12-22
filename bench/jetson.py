@@ -59,6 +59,38 @@ def keep_fp16(prefixes: str) -> None:
     trt.OnnxParser = Parser
 
 
+def unshuffle_as_conv(ckpt: str, mode: str, out: Path) -> str:
+    """Write a copy of `ckpt` whose detail path computes PixelUnshuffle with a convolution; the function is unchanged.
+    conv: one-hot 2x2 stride-2 grouped conv. fused: that conv merged with the depthwise 3x3 into one 6x6 stride-2 grouped conv."""
+    from . import pra
+    assert mode in ("conv", "fused"), mode
+    ck = torch.load(ckpt, map_location="cpu", weights_only=False)
+    n = 0
+    for net_ in (ck.get("model"), ck.get("ema")):
+        for m in net_.modules() if net_ is not None else ():
+            if not isinstance(m, pra.S4Concat) or not isinstance(m.stem[0], torch.nn.PixelUnshuffle):
+                continue
+            dw = m.stem[1].conv
+            c, w = dw.in_channels // 4, dw.weight.data
+            k, pad = (2, 0) if mode == "conv" else (6, 2)
+            new = torch.nn.Conv2d(c, 4 * c, k, 2, pad, groups=c, bias=False).to(w.dtype)
+            new.weight.data.zero_()
+            for q in range(4):
+                dy, dx = divmod(q, 2)
+                new.weight.data[q::4, 0, dy::2, dx::2] = 1 if mode == "conv" else w[q::4, 0]
+            new.weight.requires_grad_(False)
+            if mode == "conv":
+                m.stem[0] = new
+            else:
+                m.stem[0], m.stem[1].conv = torch.nn.Identity(), new
+            n += 1
+    assert n, f"no detail path in {ckpt}"
+    out.mkdir(parents=True, exist_ok=True)
+    f = out / f"{Path(ckpt).stem}_{mode}.pt"
+    torch.save(ck, f)
+    return str(f)
+
+
 def result(kind: str, **kw) -> None:
     print("RESULT " + json.dumps({"kind": kind, **kw}), flush=True)
 
@@ -238,6 +270,10 @@ def run(cfg: dict, root: Path, out: Path) -> dict:
     path = out / "jetson.json"
     models, batches, precs = cfg["models"], cfg.get("batches", [1]), cfg.get("precisions", ["fp16"])
     res: dict = {"config": cfg, "builds": [], "modes": {}, "ap": {}}
+
+    for m in cfg.get("profile", []) + models:
+        if m.get("unshuffle"):
+            m["ckpt"] = unshuffle_as_conv(m["ckpt"], m["unshuffle"], out / "converted")
 
     if cfg.get("profile"):
         set_mode(cfg.get("final_mode", "MAXN_SUPER"))
