@@ -1,6 +1,6 @@
 # Fusion: learned gate, seed 0. Reviewer 1.8: learned sigmoid gate on the detail feature with default-init concat instead of zero-init concat (1.56 M, 18.15 G).
 # 100 epochs, recipe v1, one Kaggle T4, batch 8.
-smoke: true
+smoke: false
 data_root: /tmp/visdrone/data
 tasks:
 - data
