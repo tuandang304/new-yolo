@@ -25,11 +25,38 @@ import torch
 MODES = {"15W": 0, "25W": 1, "MAXN_SUPER": 2}  # nvpmodel ids on Orin Nano Super
 CACHE = Path.home() / "engine-cache"
 REPO = Path(__file__).resolve().parent.parent
-BUILD = ("import sys; from bench import pra; from ultralytics import YOLO; a = sys.argv; "
+BUILD = ("import sys; from bench import pra, jetson; from ultralytics import YOLO; a = sys.argv; "
+         "jetson.keep_fp16(a[7]) if len(a) > 7 and a[7] else None; "
          "kw = dict(data=a[5]) if a[3] == 'int8' else {}; "
          "kw.update(dict(nms=False, max_det=1000) if a[6] == 'e2e' else {}); "
          "YOLO(a[1]).export(format='engine', imgsz=int(a[2]), quantize=8 if a[3] == 'int8' else 16, batch=int(a[4]), "
          "device=0, simplify=True, verbose=False, **kw)")
+
+
+def keep_fp16(prefixes: str) -> None:
+    """Make every later TensorRT build in this process run the layers named after these ONNX nodes (comma-separated, e.g.
+    "/model.16/") in FP16. Only for INT8 builds: Ultralytics then sets OBEY_PRECISION_CONSTRAINTS for its own head layers."""
+    import tensorrt as trt
+    keys, orig = prefixes.split(","), trt.OnnxParser
+
+    class Parser:
+        def __init__(self, network, logger):
+            self.network, self.p = network, orig(network, logger)
+
+        def parse_from_file(self, f):
+            ok, n = self.p.parse_from_file(f), 0
+            for i in range(self.network.num_layers):
+                layer = self.network.get_layer(i)
+                if any(k in layer.name for k in keys) and layer.type != trt.LayerType.CONSTANT and layer.get_output(0).dtype == trt.float32:
+                    layer.precision = trt.float16
+                    for j in range(layer.num_outputs):
+                        layer.set_output_type(j, trt.float16)
+                    n += 1
+            print(f"[mixed] {n} layers of {prefixes} kept in FP16", flush=True)
+            assert n, f"no layer matches {prefixes}"
+            return ok
+
+    trt.OnnxParser = Parser
 
 
 def result(kind: str, **kw) -> None:
@@ -44,6 +71,7 @@ def engine_path(m: dict, prec: str, batch: int) -> Path:
     import tensorrt
     sha = hashlib.sha256(Path(m["ckpt"]).read_bytes()).hexdigest()[:10]
     mode = "_e2e" if m.get("nms") is False else ""  # NMS-free one-to-one engine (end-to-end TopK baked in, k=1000)
+    mode += "_fp" + m["keep_fp16"].replace("/", "").replace("model.", "L") if m.get("keep_fp16") else ""
     return CACHE / f"{m['tag']}_{prec}_b{batch}_{m['imgsz']}{mode}_{sha}_trt{tensorrt.__version__}.engine"
 
 
@@ -57,10 +85,11 @@ def build(m: dict, prec: str, batch: int, calib: Path | None) -> Path:
     pt.write_bytes(Path(m["ckpt"]).read_bytes())
     t0 = time.time()
     r = subprocess.run([sys.executable, "-c", BUILD, str(pt), str(m["imgsz"]), prec, str(batch), str(calib),
-                        "e2e" if m.get("nms") is False else "nms"],
+                        "e2e" if m.get("nms") is False else "nms", m.get("keep_fp16", "")],
                        cwd=REPO, capture_output=True, text=True)
     text = r.stdout + r.stderr
     ok = r.returncode == 0 and eng.exists()
+    print("\n".join(l for l in text.splitlines() if l.startswith("[mixed]")), flush=True)
     if not ok:
         print("\n".join(text.strip().splitlines()[-15:]), flush=True)
         raise RuntimeError(f"engine build failed: {m['tag']} {prec} b{batch} rc={r.returncode}")
@@ -105,10 +134,36 @@ def free() -> None:
     torch.cuda.empty_cache()
 
 
-def e2e(eng: Path, imgsz: int, images: list[np.ndarray], n_warm: int, n_iter: int) -> dict:
+def profile(m: dict, out: Path) -> dict:
+    """Per-layer TensorRT FP16 times: FP16 ONNX export, then the system trtexec (it builds with the system TensorRT, not the
+    pinned one). Writes <tag>_profile.json (times) and <tag>_layers.json (ONNX origin, tensor formats) to `out`."""
+    from ultralytics import YOLO
+    pt = out / f"{m['tag']}.pt"
+    pt.write_bytes(Path(m["ckpt"]).read_bytes())
+    code = ("import sys; from bench import pra; from ultralytics import YOLO; "
+            "YOLO(sys.argv[1]).export(format='onnx', imgsz=int(sys.argv[2]), quantize=16, device=0, simplify=True, opset=17, verbose=False)")
+    subprocess.run([sys.executable, "-c", code, str(pt), str(m["imgsz"])], cwd=REPO, check=True, capture_output=True, text=True)
+    f = {k: out / f"{m['tag']}_{k}.json" for k in ("profile", "layers")}
+    t0 = time.time()
+    r = subprocess.run(["trtexec", f"--onnx={pt.with_suffix('.onnx')}", "--profilingVerbosity=detailed", "--separateProfileRun",
+                        "--useSpinWait", "--duration=10", f"--exportProfile={f['profile']}", f"--exportLayerInfo={f['layers']}"],
+                       capture_output=True, text=True)
+    if r.returncode or not f["profile"].exists():
+        print((r.stdout + r.stderr)[-3000:], flush=True)
+        raise RuntimeError(f"trtexec failed for {m['tag']}: rc={r.returncode}")
+    gpu = [l.split("]")[-1].strip() for l in r.stdout.splitlines() if "GPU Compute Time: min" in l]
+    rows = [x for x in json.loads(f["profile"].read_text()) if "name" in x]
+    res = {"tag": m["tag"], "layers": len(rows), "sum_median_ms": round(sum(x["medianMs"] for x in rows), 3),
+           "gpu_compute": gpu[-1] if gpu else None, "sec": round(time.time() - t0)}
+    result("profile", **res)
+    return res
+
+
+def e2e(eng: Path, imgsz: int, images: list[np.ndarray], n_warm: int, n_iter: int, flip: bool = False) -> dict:
     from ultralytics import YOLO
     model = YOLO(str(eng), task="detect")
-    call = lambda im: model.predict(im, imgsz=imgsz, conf=0.25, device=0, verbose=False)
+    # flip: the timed call also reverses the channels, as bench.measure does (session of run 45a9ca17)
+    call = lambda im: model.predict(im[..., ::-1].copy() if flip else im, imgsz=imgsz, conf=0.25, device=0, verbose=False)
     for i in range(n_warm):
         call(images[i % len(images)])
     torch.cuda.synchronize()
@@ -178,10 +233,19 @@ def calib_yaml(root: Path, n: int) -> Path:
 def run(cfg: dict, root: Path, out: Path) -> dict:
     from PIL import Image
     from . import measure  # noqa: F401  registers the Ultralytics warning filter
+    out = out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     path = out / "jetson.json"
     models, batches, precs = cfg["models"], cfg.get("batches", [1]), cfg.get("precisions", ["fp16"])
     res: dict = {"config": cfg, "builds": [], "modes": {}, "ap": {}}
+
+    if cfg.get("profile"):
+        set_mode(cfg.get("final_mode", "MAXN_SUPER"))
+        res["profile"] = {}
+        for i, m in enumerate(cfg["profile"]):
+            progress("profile", i, len(cfg["profile"]))
+            res["profile"][m["tag"]] = profile(m, out)
+            path.write_text(json.dumps(res, indent=1))
 
     calib = calib_yaml(root, cfg.get("calib_images", 512)) if "int8" in precs else None
     # INT8 first: its calibration is the least tested path, so a failure shows before the FP16 builds
@@ -215,6 +279,10 @@ def run(cfg: dict, root: Path, out: Path) -> dict:
                                **e2e(engines[(m["tag"], prec, 1)], m["imgsz"], images, n_warm, n_iter)}
                         res["modes"][mode]["rows"].append(row)
                         result("jetson", **row)
+                        if cfg.get("flip_test"):
+                            row = {**row, "measure": "e2e_flip", **e2e(engines[(m["tag"], prec, 1)], m["imgsz"], images, n_warm, n_iter, flip=True)}
+                            res["modes"][mode]["rows"].append(row)
+                            result("jetson", **row)
                     for (tag, prec, b), eng in engines.items():
                         if tag == m["tag"]:
                             row = {"mode": mode, "round": rd, "tag": tag, "prec": prec, "measure": "net", "batch": b, **net(eng, b, m["imgsz"])}
