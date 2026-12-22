@@ -1,34 +1,53 @@
-# Jetson: NMS-free (one-to-one, end-to-end TopK k=1000 baked into the engine) against NMS (one-to-many + NMS), TensorRT FP16,
-# Orin Nano MAXN_SUPER + jetson_clocks. Latency and board energy for every model (3 shuffled rounds), engine AP on val for
-# every model: YOLO26n NMS s0-2, GuideDet-YOLO NMS s0-2, YOLO26n NMS-free s0-2, GuideDet-YOLO end-to-end head NMS-free s0-2.
-# The guidedet_e2e weights are best.pt of runs 0a49703e / 8f28d29d / d0b27b1f (pulled from their Kaggle kernels).
+# UAVDT: no detail path, seed 1. Reviewer 1.7: does the detail path help on a second dataset? GuideDet-YOLO without the path on UAVDT-DET.
+# 100 epochs, recipe v1, one Kaggle T4, batch 8.
 smoke: false
-data_root: ~/visdrone/data
-data_splits: [train, valid]
+data_root: /tmp/uavdt/data
 tasks:
-- jetson
-jetson:
-  modes: [MAXN_SUPER]
-  final_mode: MAXN_SUPER
-  rounds: 3
-  order_seed: 0
-  latency_images: 200
-  n_warm: 30
-  n_iter: 200
-  idle_s: 10
-  batches: [1]
-  precisions: [fp16]
-  ap: true
-  models:
-  - {tag: yolo26n_s0, ckpt: weights/yolo26n_s0.pt, imgsz: 1280}
-  - {tag: grp_s0, ckpt: weights/grp_s0.pt, imgsz: 1280}
-  - {tag: yolo26n_s1, ckpt: weights/yolo26n_s1.pt, imgsz: 1280}
-  - {tag: yolo26n_s2, ckpt: weights/yolo26n_s2.pt, imgsz: 1280}
-  - {tag: grp_s1, ckpt: weights/grp_s1.pt, imgsz: 1280}
-  - {tag: grp_s2, ckpt: weights/grp_s2.pt, imgsz: 1280}
-  - {tag: yolo26n_e2e_s0, ckpt: weights/yolo26n_s0.pt, imgsz: 1280, nms: false}
-  - {tag: yolo26n_e2e_s1, ckpt: weights/yolo26n_s1.pt, imgsz: 1280, nms: false}
-  - {tag: yolo26n_e2e_s2, ckpt: weights/yolo26n_s2.pt, imgsz: 1280, nms: false}
-  - {tag: guidedet_e2e_s0, ckpt: weights/guidedet_e2e_s0.pt, imgsz: 1280, nms: false}
-  - {tag: guidedet_e2e_s1, ckpt: weights/guidedet_e2e_s1.pt, imgsz: 1280, nms: false}
-  - {tag: guidedet_e2e_s2, ckpt: weights/guidedet_e2e_s2.pt, imgsz: 1280, nms: false}
+- data
+- train
+train:
+  model: rev_uavdt_nopath_s1
+  epochs: 100
+  imgsz: 1280
+  seeds:
+  - 1
+  arch:
+    yaml: models/pra_a20_o2m.yaml
+    head_c3: 64
+    stride_mult: 64
+    inherit:
+      ranges:
+      - - 0
+        - 6
+        - 0
+      - - 7
+        - 19
+        - 1
+      detect_levels:
+      - 0
+      - 1
+    head_fb: false
+    lowrank:
+      layers:
+      - 3
+      - 5
+      - 8
+      ratio: 0.5
+  extra:
+    workers: 8
+    cache: false
+    batch: 8
+    optimizer: MuSGD
+    lr0: 0.01
+    momentum: 0.9
+    close_mosaic: 0
+  final_ckpt: last
+eval:
+  imgsz:
+  - 1280
+  splits:
+  - test
+dataset: uavdt
+uavdt:
+  train_step: 5
+  test_step: 1
