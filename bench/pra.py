@@ -875,6 +875,10 @@ class DensityLossModel(_DetectionModel):
 #                      stem(s4) = 1x1(DW3x3(PixelUnshuffle(s4))) with `ch` channels; the next C3k2's cv1 gets a zero-init
 #                      input slice for it, so the network is exactly the base at step 0.
 #                      O-2 (guided: true): s4 = C3k2-light(cat(up2(1x1(top-down stride 8)), L2)); guided: false uses raw L2.
+#                      fuse (default zero_concat) picks how the stem output joins the P3 block, for the fusion ablation:
+#                        rand_concat - same widened cv1, but the new input slice keeps PyTorch's default init;
+#                        gate        - rand_concat with s4 scaled by a learned gate sigmoid(1x1([top, s4])) (starts at 0.5);
+#                        residual    - cv1 not widened; the stem output is added to the P3 block's output (BN gain 0 at init).
 #   stack_o.aux:       {w: 0.25, max_px: 32} O-3: training-only centre-heatmap focal loss on s4 for objects whose longer
 #                      side is < max_px input pixels (EGSS-style fixed assignment, no TAL); never evaluated at inference.
 #   stack_o.p3_expand: [4, 17] O-4: one extra C3k(c, c, n=2, e=1.0) appended inside each C3k2; cv2 gets a zero-init slice.
@@ -882,8 +886,10 @@ class DensityLossModel(_DetectionModel):
 class S4Concat(nn.Module):
     """[top, b8, s4] -> cat(top, b8, stem(s4')) with s4' = guided(top, s4) or s4. Keeps a training-only aux heatmap of s4'."""
 
-    def __init__(self, c_top: int, c_s4: int, guided: bool, mid: int, ch: int, nc: int, aux: bool):
+    def __init__(self, c_top: int, c_s4: int, guided: bool, mid: int, ch: int, nc: int, aux: bool,
+                 fuse: str = "zero_concat"):
         super().__init__()
+        assert fuse in ("zero_concat", "rand_concat", "gate", "residual"), fuse
         from ultralytics.nn.modules.block import C3k2
         from ultralytics.nn.modules.conv import DWConv
         self.d = 1
@@ -892,6 +898,13 @@ class S4Concat(nn.Module):
             self.t = _Conv(c_top, mid, 1, 1)
             self.g = C3k2(mid + c_s4, c_s4, n=1, c3k=False, e=0.25)
         self.stem = nn.Sequential(nn.PixelUnshuffle(2), DWConv(4 * c_s4, 4 * c_s4, 3), _Conv(4 * c_s4, ch, 1, 1))
+        self.gate = None
+        if fuse == "gate":
+            self.gate = nn.Conv2d(c_top + ch, ch, 1)
+            nn.init.zeros_(self.gate.weight)
+            nn.init.zeros_(self.gate.bias)
+        if fuse == "residual":
+            _zero_bn(self.stem[-1])
         self.aux = nn.Conv2d(c_s4, nc, 1) if aux else None
         if aux:
             nn.init.constant_(self.aux.bias, -4.6)  # prior 0.01 (RetinaNet): keeps the 8M-cell negative term small at step 0
@@ -903,7 +916,17 @@ class S4Concat(nn.Module):
             s4 = self.g(torch.cat([F.interpolate(self.t(top), scale_factor=2.0, mode="nearest"), s4], 1))
         if self.aux is not None and self.training:
             self._aux = self.aux(s4)
-        return torch.cat([top, b8, self.stem(s4)], 1)
+        s = self.stem(s4)
+        if getattr(self, "gate", None) is not None:  # getattr: checkpoints pickled before the fusion ablation lack it
+            s = s * torch.sigmoid(self.gate(torch.cat([top, s], 1)))
+        return torch.cat([top, b8, s], 1)
+
+
+class C3k2AddTail(_C3k2):
+    """C3k2 on the first `c_main` input channels; the remaining channels are added to its output (residual fusion)."""
+
+    def forward(self, x):
+        return super().forward(x[:, :self.c_main]) + x[:, self.c_main:]
 
 
 class TwinC3k2(nn.Module):
@@ -961,13 +984,19 @@ def _stack_o_surgery(model, arch: dict) -> None:
         ch_of = lambda j: (seq[j].cv2.conv.out_channels if hasattr(seq[j], "cv2") else None)
         c_top = ch_of(top_src - 1) if ch_of(top_src) is None else ch_of(top_src)  # Upsample/DySample keep channels
         c_s4, ch = ch_of(src), s.get("ch", 64)
-        new = S4Concat(c_top, c_s4, s.get("guided", True), s.get("mid", 32), ch, det.nc, bool(so.get("aux")))
+        fuse = s.get("fuse", "zero_concat")
+        new = S4Concat(c_top, c_s4, s.get("guided", True), s.get("mid", 32), ch, det.nc, bool(so.get("aux")), fuse)
         new.i, new.f, new.type = old.i, [*old.f, src], "bench.pra.S4Concat"
         new.np = sum(p.numel() for p in new.parameters())
         seq[at] = new
         model.save = sorted(set(model.save) | {src})
         nxt = seq[at + 1]
-        model._o_widen.append((at + 1, "det.cv1" if twin_at == at + 1 else "cv1", _widen_in(nxt.cv1, ch)))
+        if fuse == "residual":
+            assert type(nxt) is _C3k2 and nxt.cv2.conv.out_channels == ch, (type(nxt), ch)
+            nxt.__class__, nxt.c_main = C3k2AddTail, nxt.cv1.conv.in_channels
+        else:
+            model._o_widen.append((at + 1, "det.cv1" if twin_at == at + 1 else "cv1", _widen_in(nxt.cv1, ch)))
+            model._o_rand = fuse in ("rand_concat", "gate")
         nxt.np = sum(p.numel() for p in nxt.parameters())
     if twin_at is not None:
         det_m = seq[twin_at]
@@ -1018,11 +1047,14 @@ def stack_o_fix(model, arch: dict, src: str = "yolo26n.pt") -> None:
         attr = attr.split(".")[-1]
         with torch.no_grad():
             conv.conv.weight.zero_()
+            if getattr(model, "_o_rand", False):
+                nn.init.kaiming_uniform_(conv.conv.weight, a=5 ** 0.5)  # nn.Conv2d default, over the widened fan-in
             conv.conv.weight[:, :old_in] = sd_src[f"model.{si}.{attr}.conv.weight"]
             for k in ("weight", "bias", "running_mean", "running_var"):
                 getattr(conv.bn, k).copy_(sd_src[f"model.{si}.{attr}.bn.{k}"])
         print(f"[pra] stack_o: layer {i}.{attr} COCO slice [:, :{old_in}] from model.{si}, "
-              f"new slice [:, {old_in}:{conv.conv.in_channels}] = 0", flush=True)
+              f"new slice [:, {old_in}:{conv.conv.in_channels}] "
+              f"{'default init' if getattr(model, '_o_rand', False) else '= 0'}", flush=True)
 
 
 class S4AuxLoss:

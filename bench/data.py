@@ -26,6 +26,11 @@ from pathlib import Path
 from PIL import Image, ImageDraw
 
 NAMES = ["pedestrian", "people", "bicycle", "car", "van", "truck", "tricycle", "awning-tricycle", "bus", "motor"]
+UAVDT_NAMES = ["car", "truck", "bus"]
+UAVDT_URL = "https://www.kaggle.com/api/v1/datasets/download/myncoder0908/uavdt-dataset"  # UAV-benchmark-M frames + original GT files
+# Official UAVDT-DET test sequences (the 20 with published detector results in UAV-benchmark-MOTD_v1.0/RES_DET); the other 30 train.
+UAVDT_TEST = ["M0203", "M0205", "M0208", "M0209", "M0403", "M0601", "M0602", "M0606", "M0701", "M0801", "M0802", "M1001",
+              "M1004", "M1007", "M1009", "M1101", "M1301", "M1302", "M1303", "M1401"]
 ASSETS = "https://github.com/ultralytics/assets/releases/download/v0.0.0"
 SPLITS = {"train": "VisDrone2019-DET-train", "valid": "VisDrone2019-DET-val", "test": "VisDrone2019-DET-test-dev"}
 
@@ -120,6 +125,85 @@ def prepare(root: str | Path, cache: str | Path | None = None, splits: list[str]
     (root / "data.yaml").write_text(
         f"path: {root.resolve()}\ntrain: train/images\nval: valid/images\ntest: test/images\n"
         f"nc: {len(NAMES)}\nnames:\n" + "".join(f"  {i}: {n}\n" for i, n in enumerate(NAMES)))
+    (root / "manifest.json").write_text(json.dumps(manifest, indent=2))
+    return root
+
+
+def use_names(names: list[str]) -> None:
+    """Switch the class list in place: evaluate, predict and qualitative import the NAMES object."""
+    NAMES[:] = names
+
+
+def _uavdt_seq(rows: str) -> dict[int, list[list[int]]]:
+    by: dict[int, list[list[int]]] = {}
+    for row in rows.split():
+        v = [int(float(x)) for x in row.split(",")]
+        by.setdefault(v[0], []).append(v)
+    return by
+
+
+def prepare_uavdt(root: str | Path, train_step: int = 5, test_step: int = 1, zip_path: str | Path | None = None) -> Path:
+    """UAVDT-DET with the official sequence split, in the layout of prepare() (splits train and test; val in data.yaml is a
+    100-image train sample that only feeds the training log, because UAVDT has no validation split).
+    Frames are 30 fps video, so training keeps every `train_step`-th frame. GT rows: frame, id, x, y, w, h, out-of-view,
+    occlusion, class (1 car, 2 truck, 3 bus); *_gt_ignore.txt boxes become the evaluator's ignore regions."""
+    import io
+    use_names(UAVDT_NAMES)
+    root = Path(root)
+    if (root / "manifest.json").exists():
+        return root
+    z = Path(zip_path or root.parent / "uavdt.zip")
+    if not zip_path:
+        root.parent.mkdir(parents=True, exist_ok=True)
+        _download(UAVDT_URL, z)
+    manifest = {"source": UAVDT_URL, "train_step": train_step, "test_step": test_step, "splits": {}}
+    with zipfile.ZipFile(z) as zf:
+        frames: dict[str, list[str]] = {}
+        for n in sorted(zf.namelist()):
+            if n.endswith(".jpg"):
+                frames.setdefault(Path(n).parent.name, []).append(n)
+        gt_dir = next(str(Path(n).parent) for n in zf.namelist() if n.endswith("_gt_whole.txt"))
+        assert len(frames) == 50 and set(UAVDT_TEST) <= set(frames), sorted(frames)
+        for split, step in (("train", train_step), ("test", test_step)):
+            seqs = [s for s in sorted(frames) if (s in UAVDT_TEST) == (split == "test")]
+            (root / split / "images").mkdir(parents=True, exist_ok=True)
+            (root / split / "labels").mkdir(parents=True, exist_ok=True)
+            images, anns, ignores, n_bad = [], [], {}, 0
+            for s in seqs:
+                gt = _uavdt_seq(zf.read(f"{gt_dir}/{s}_gt_whole.txt").decode())
+                ig = _uavdt_seq(zf.read(f"{gt_dir}/{s}_gt_ignore.txt").decode())
+                for member in frames[s][::step]:
+                    fr, name, iid = int(Path(member).stem[3:]), f"{s}_{Path(member).name}", len(images)
+                    data = zf.read(member)
+                    w, h = Image.open(io.BytesIO(data)).size
+                    (root / split / "images" / name).write_bytes(data)
+                    images.append({"id": iid, "file_name": name, "width": w, "height": h})
+                    clip = lambda v: (max(0, v[2]), max(0, v[3]), min(w, v[2] + v[4]), min(h, v[3] + v[5]))
+                    ignores[iid] = [[a, b, c - a, d - b] for a, b, c, d in map(clip, ig.get(fr, [])) if c > a and d > b]
+                    lines = []
+                    for v in gt.get(fr, []):
+                        x0, y0, x1, y1 = clip(v)
+                        if x1 <= x0 or y1 <= y0:
+                            n_bad += 1
+                            continue
+                        cls, bw, bh = v[8] - 1, x1 - x0, y1 - y0
+                        assert 0 <= cls < 3, (s, v)
+                        lines.append(f"{cls} {(x0 + bw / 2) / w:.6f} {(y0 + bh / 2) / h:.6f} {bw / w:.6f} {bh / h:.6f}")
+                        anns.append({"id": len(anns) + 1, "image_id": iid, "category_id": cls, "bbox": [x0, y0, bw, bh],
+                                     "area": bw * bh, "iscrowd": 0})
+                    (root / split / "labels" / name).with_suffix(".txt").write_text("\n".join(lines) + ("\n" if lines else ""))
+            if split == "test":
+                cats = [{"id": i, "name": n, "supercategory": "uavdt"} for i, n in enumerate(NAMES)]
+                (root / "coco_test.json").write_text(json.dumps({"images": images, "annotations": anns, "categories": cats}))
+                (root / "ignore_test.json").write_text(json.dumps(ignores))
+            manifest["splits"][split] = {"sequences": len(seqs), "images": len(images), "gt_boxes": len(anns),
+                                         "ignore_boxes": sum(map(len, ignores.values())), "degenerate_dropped": n_bad}
+            print(f"[data] uavdt {split}: {manifest['splits'][split]}", flush=True)
+    names = sorted(p.name for p in (root / "train" / "images").iterdir())
+    pick = random.Random(0).sample(names, min(100, len(names)))
+    (root / "trainlog.txt").write_text("".join(f"./train/images/{n}\n" for n in sorted(pick)))
+    (root / "data.yaml").write_text(f"path: {root.resolve()}\ntrain: train/images\nval: trainlog.txt\ntest: test/images\n"
+                                    f"nc: {len(NAMES)}\nnames:\n" + "".join(f"  {i}: {n}\n" for i, n in enumerate(NAMES)))
     (root / "manifest.json").write_text(json.dumps(manifest, indent=2))
     return root
 

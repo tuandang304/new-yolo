@@ -50,6 +50,8 @@ def env_info() -> dict:
 
 
 def data_root(cfg: dict) -> Path:
+    if cfg.get("dataset") == "uavdt":
+        return D.prepare_uavdt(cfg.get("data_root", "/tmp/uavdt/data"), **cfg.get("uavdt", {}))
     return D.prepare(os.path.expanduser(cfg.get("data_root", "/tmp/visdrone/data")), splits=cfg.get("data_splits"))
 
 
@@ -165,6 +167,8 @@ def task_train(cfg: dict, root: Path, seed: int, gpu: int) -> dict:
     train_root = D.masked_train(root) if t.get("mask_ignore") else root  # evaluation always uses the unmasked `root`
     STAGE["now"] = "train"
     ckpt, info = train(model, train_root, out, epochs, t.get("imgsz", 640), seed, dev, t.get("extra"), t.get("arch"))
+    if t.get("final_ckpt") == "last":  # no validation split to select on: score the last epoch's EMA weights
+        ckpt = str(Path(ckpt).with_name("last.pt"))
     log_result("train", {"model": model, "seed": seed, **info})
     ev = cfg.get("eval", {})
     STAGE["now"] = "eval"
