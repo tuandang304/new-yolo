@@ -270,6 +270,8 @@ def make_subset(root: Path, out: Path, n: dict[str, int], seed: int = 0) -> Path
         return out
     rng = random.Random(seed)
     for split, k in n.items():
+        if not (root / split / "images").is_dir():  # UAVDT has no validation split
+            continue
         names = sorted(p.name for p in (root / split / "images").iterdir())
         keep = sorted(rng.sample(names, min(k, len(names))))
         for sub in ("images", "labels"):
