@@ -8,7 +8,8 @@ if [ -f /etc/nv_tegra_release ]; then
   bash scripts/setup_jetson.sh
   source "$HOME/venvs/bench/bin/activate"
 else
-  python -m pip install -q --disable-pip-version-check -r requirements-run.txt
+  # gradio (Kaggle image, unused here) conflicts with our pillow; hide only that notice, keep pip's exit code
+  python -m pip install -q --disable-pip-version-check -r requirements-run.txt 2> >(grep -v "dependency resolver does not\|^gradio .*pillow" >&2)
 fi
 export ORX_OUTPUT_DIR="${ORX_OUTPUT_DIR:-$PWD/outputs}"
 mkdir -p "$ORX_OUTPUT_DIR"
