@@ -1,4 +1,4 @@
-# Jetson: INT8 with the detail path or the head kept in FP16. Reviewer 1.11: which part loses the tiny-object gain under INT8? INT8 engines with the detail path (L16) or the detection head kept in FP16, seeds 0-2, validation AP and latency.
+# Jetson: INT8 with the detail path or the head kept in FP16. Reviewer 1.11: which part loses the tiny-object gain under INT8? INT8 engines with the detail path (L16) or the detection head kept in FP16, seeds 0-2, validation AP and latency. Also profiles two exact convolution forms of the pixel rearrangement.
 smoke: false
 data_root: ~/visdrone/data
 data_splits:
@@ -7,6 +7,15 @@ data_splits:
 tasks:
 - jetson
 jetson:
+  profile:
+  - tag: grp_s0_conv
+    ckpt: weights/grp_s0.pt
+    imgsz: 1280
+    unshuffle: conv
+  - tag: grp_s0_fused
+    ckpt: weights/grp_s0.pt
+    imgsz: 1280
+    unshuffle: fused
   modes:
   - MAXN_SUPER
   final_mode: MAXN_SUPER
