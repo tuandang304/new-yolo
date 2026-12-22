@@ -1,6 +1,6 @@
 # UAVDT: GuideDet-YOLO, seed 0. Reviewer 1.7: second UAV dataset. GuideDet-YOLO on UAVDT-DET, official split, every 5th training frame, last checkpoint (no selection on test).
 # 100 epochs, recipe v1, one Kaggle T4, batch 8.
-smoke: true
+smoke: false
 data_root: /tmp/uavdt/data
 tasks:
 - data
