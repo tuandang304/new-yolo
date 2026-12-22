@@ -54,6 +54,7 @@ def train(model: str, data_root: Path, out: Path, epochs: int, imgsz: int, seed:
 def _tal_on(gpu: int) -> None:
     """Run the label assignment (no gradients) on another GPU, for heads whose assignment does not fit beside the model.
     Same computation; the first batch is also assigned the stock way and must give the same targets."""
+    import numpy as np
     import torch
     from ultralytics.utils.tal import TaskAlignedAssigner as T
     if torch.cuda.device_count() <= gpu:
@@ -65,7 +66,13 @@ def _tal_on(gpu: int) -> None:
     def forward(self, *args, **kw):
         home = args[0].device
         to = lambda x, d: x.to(d) if torch.is_tensor(x) else x
-        out = tuple(to(o, home) for o in stock(self, *(to(a, f"cuda:{gpu}") for a in args), **{k: to(v, f"cuda:{gpu}") for k, v in kw.items()}))
+        sc, bx, pts, gl, gb, mg = (to(a, f"cuda:{gpu}") for a in args)
+        ex = {k: to(v, f"cuda:{gpu}") for k, v in kw.items()}
+        # one image at a time with only its own objects: a batch is padded to its most crowded image (up to 900 objects)
+        n = (mg.squeeze(-1).bool() * torch.arange(1, mg.shape[1] + 1, device=mg.device)).amax(1).tolist() if mg.shape[1] else [0] * len(sc)
+        rows = [stock(self, sc[i:i + 1], bx[i:i + 1], pts, gl[i:i + 1, :k], gb[i:i + 1, :k], mg[i:i + 1, :k], **{q: v[i:i + 1] for q, v in ex.items()})
+                for i, k in enumerate(n)]
+        out = tuple(to(torch.cat([r[j].to(rows[int(np.argmax(n))][j].dtype) for r in rows]), home) for j in range(5))
         if not state["checked"] and bool(args[-1].any()):
             ref = stock(self, *args, **kw)
             fg = ref[3].bool()  # target boxes and labels of background anchors are placeholders that the loss ignores
