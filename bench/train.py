@@ -13,6 +13,9 @@ def train(model: str, data_root: Path, out: Path, epochs: int, imgsz: int, seed:
           extra: dict | None = None, arch: dict | None = None) -> tuple[str, dict]:
     extra = extra or {}
     t0 = time.time()
+    if arch and arch.get("tal_device") is not None:
+        arch = dict(arch)
+        _tal_on(arch.pop("tal_device"))
     if arch:  # proposed architecture: custom trainer builds the model and inherits YOLO26n COCO tensors
         from ultralytics import YOLO
         from .pra import make_trainer
@@ -46,6 +49,33 @@ def train(model: str, data_root: Path, out: Path, epochs: int, imgsz: int, seed:
         m.train(**kw)
         ckpt = out / "train" / "checkpoint_best_total.pth"
     return str(ckpt), {"train_hours": round((time.time() - t0) / 3600, 3), "train_kwargs": {k: str(v) for k, v in kw.items()}}
+
+
+def _tal_on(gpu: int) -> None:
+    """Run the label assignment (no gradients) on another GPU, for heads whose assignment does not fit beside the model.
+    Same computation; the first batch is also assigned the stock way and must give the same targets."""
+    import torch
+    from ultralytics.utils.tal import TaskAlignedAssigner as T
+    if torch.cuda.device_count() <= gpu:
+        print(f"[tal] only {torch.cuda.device_count()} GPU(s) visible, assignment stays on the training GPU", flush=True)
+        return
+    stock, state = T.forward, {"checked": False}
+
+    @torch.no_grad()
+    def forward(self, *args, **kw):
+        home = args[0].device
+        to = lambda x, d: x.to(d) if torch.is_tensor(x) else x
+        out = tuple(to(o, home) for o in stock(self, *(to(a, f"cuda:{gpu}") for a in args), **{k: to(v, f"cuda:{gpu}") for k, v in kw.items()}))
+        if not state["checked"] and bool(args[-1].any()):
+            ref = stock(self, *args, **kw)
+            fg = ref[3].bool()  # target boxes and labels of background anchors are placeholders that the loss ignores
+            same = torch.equal(fg, out[3].bool()) and all(torch.allclose(a[fg].float(), b[fg].float(), atol=1e-4) for a, b in zip(ref, out))
+            print(f"[tal] assignment on cuda:{gpu}, first batch identical to stock: {same}", flush=True)
+            assert same, "assignment differs between GPUs"
+            state["checked"] = True
+        return out
+
+    T.forward = forward
 
 
 def _attach_log(y) -> None:
