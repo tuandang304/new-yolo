@@ -19,6 +19,7 @@ import json
 import os
 import random
 import shutil
+import time
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -48,8 +49,19 @@ def _download(url: str, dst: Path) -> None:
         return
     tmp = dst.with_suffix(".part")
     print(f"[data] downloading {url}", flush=True)
-    with urllib.request.urlopen(url) as r, open(tmp, "wb") as f:
-        shutil.copyfileobj(r, f, length=1 << 22)
+    for wait in (10, 30, 60, 120, None):
+        try:
+            with urllib.request.urlopen(url, timeout=120) as r, open(tmp, "wb") as f:
+                shutil.copyfileobj(r, f, length=1 << 22)
+                size = r.headers.get("Content-Length")
+                if size and f.tell() != int(size):  # a dropped connection can also end the stream without an error
+                    raise ConnectionError(f"got {f.tell()} of {size} bytes")
+            break
+        except OSError as e:
+            if wait is None:
+                raise
+            print(f"[data] download failed ({e}), retrying in {wait} s", flush=True)
+            time.sleep(wait)
     tmp.rename(dst)
 
 
