@@ -1,6 +1,6 @@
 # Standard P2 head instead of the guided path, seed 0. Reviewers 1.1/1.6: is the guided path more efficient than a normal stride-4 head? Same base, no detail path, yolo26-p2 style P2 level with detection on P2/P3/P4 (1.56 M, 20.82 G).
 # 100 epochs, recipe v1, one Kaggle T4, batch 8.
-smoke: true
+smoke: false
 data_root: /tmp/visdrone/data
 tasks:
 - data
